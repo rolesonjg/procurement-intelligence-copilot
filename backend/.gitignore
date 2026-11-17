@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+
+credentials/
+*.db
+*.sqlite
+*.sqlite3
+
+.chroma/
+uploads/
+__pycache__/
+.venv/
+node_modules/
+dist/

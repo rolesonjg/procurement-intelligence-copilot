@@ -1,0 +1,32 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# ChromaDB
+.chroma/
+
+# Uploaded documents
+uploads/
+
+# Google credentials
+credentials/
+
+# Frontend
+node_modules/
+dist/
+
+# IDE
+.vscode/
+.idea/
