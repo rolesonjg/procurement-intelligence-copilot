@@ -17,21 +17,56 @@ import {
   Home,
 } from "lucide-react";
 
-const call = async (path: string, token: string, options: RequestInit = {}) => {
-  const h: any = {
-    ...(options.body instanceof FormData
-      ? {}
-      : { "Content-Type": "application/json" }),
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-  };
-  const r = await fetch(path, {
+const API_URL = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
+const call = async (
+  path: string,
+  token: string,
+  options: RequestInit = {}
+): Promise<any> => {
+  if (!API_URL) {
+    throw new Error(
+      "VITE_API_URL is not configured. Set it in your frontend environment and rebuild."
+    );
+  }
+
+  const headers = new Headers(options.headers);
+
+  if (!(options.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+
+  const response = await fetch(`${API_URL}${path}`, {
     ...options,
-    headers: { ...h, ...(options.headers || {}) },
+    headers,
   });
-  const d = await r.json().catch(() => ({ detail: "Unexpected response" }));
-  if (!r.ok) throw new Error(d.detail || "Request failed");
-  return d;
+
+  const contentType = response.headers.get("content-type") || "";
+  const data = contentType.includes("application/json")
+    ? await response.json()
+    : await response.text();
+
+  if (!response.ok) {
+    const message =
+      typeof data === "object" && data !== null
+        ? data.detail || data.message
+        : data;
+
+    throw new Error(message || `Request failed with status ${response.status}`);
+  }
+
+  if (typeof data === "string") {
+    throw new Error(
+      "The backend returned a non-JSON response. Check the API URL and backend route."
+    );
+  }
+
+  return data;
 };
+
 type Doc = { id: number; filename: string; category: string; status: string };
 type ChatMessage = {
   role: "user" | "assistant";
