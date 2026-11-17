@@ -20,8 +20,7 @@ venv/
 # Uploaded documents
 uploads/
 
-# Google credentials
-credentials/
+
 
 # Frontend
 node_modules/
