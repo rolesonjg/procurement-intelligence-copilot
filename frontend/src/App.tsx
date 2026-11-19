@@ -50,6 +50,20 @@ const call = async (
     : await response.text();
 
   if (!response.ok) {
+    console.error("API request failed:", {
+      path,
+      status: response.status,
+      response: data,
+    });
+
+    // Clear an existing session only when an authenticated request gets 401.
+    // A failed login has no token and therefore stays on the login form.
+    if (response.status === 401 && token) {
+      localStorage.removeItem("pc_token");
+      window.location.reload();
+      throw new Error("Your session has expired. Please sign in again.");
+    }
+
     const message =
       typeof data === "object" && data !== null
         ? data.detail || data.message
@@ -121,16 +135,28 @@ export default function App() {
     [attachmentNames, setAttachmentNames] = useState<string[]>([]);
 
   async function load() {
+    // Documents are core workspace data; surface an error if this request fails.
     const docs = await call("/api/documents", token);
 
     setCurrent(docs.filter((x: Doc) => x.category === "current_quote"));
-
     setHistory(
       docs.filter((x: Doc) => ["historical", "gmail"].includes(x.category))
     );
 
-    setPending(await call("/api/gmail/pending", token));
-    setGmail(await call("/api/gmail/status", token));
+    // Gmail is optional. A Gmail-specific error should not block the workspace.
+    try {
+      setPending(await call("/api/gmail/pending", token));
+    } catch (e) {
+      console.error("Could not load Gmail pending items:", e);
+      setPending([]);
+    }
+
+    try {
+      setGmail(await call("/api/gmail/status", token));
+    } catch (e) {
+      console.error("Could not load Gmail connection status:", e);
+      setGmail({ connected: false });
+    }
   }
 
   useEffect(() => {
