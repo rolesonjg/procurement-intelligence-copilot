@@ -1,41 +1,135 @@
+import json
+import logging
+from functools import lru_cache
+
+from sentence_transformers import SentenceTransformer
+from sqlalchemy import create_engine, text as sql_text
+
 from app.core.config import settings
-import chromadb
+
+logger = logging.getLogger(__name__)
+
+EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
 
-def get_user_collection_name(user_id: int) -> str:
-    return f"procurement_user_{user_id}"
+# Normalize PostgreSQL URL for psycopg 3
+database_url = settings.database_url
+
+if database_url.startswith("postgresql://"):
+    database_url = database_url.replace(
+        "postgresql://", "postgresql+psycopg://", 1
+    )
+elif database_url.startswith("postgres://"):
+    database_url = database_url.replace(
+        "postgres://", "postgresql+psycopg://", 1
+    )
+
+engine = create_engine(
+    database_url,
+    pool_pre_ping=True,
+    connect_args={
+        "options": "-c search_path=public,extensions"
+    }
+)
+
+
+@lru_cache(maxsize=1)
+def get_embedding_model():
+    return SentenceTransformer(EMBEDDING_MODEL)
+
+
+def generate_embedding(content: str) -> list[float]:
+    model = get_embedding_model()
+
+    return model.encode(
+        content,
+        normalize_embeddings=True
+    ).tolist()
+
+
+def split_text(content: str, chunk_size=1200, overlap=200):
+    chunks = []
+    start = 0
+
+    while start < len(content):
+        chunks.append(content[start:start + chunk_size])
+        start += chunk_size - overlap
+
+    return chunks
 
 
 def ingest_text(
-    text: str,
+    content: str,
     document_id: str,
     owner_id: int,
     metadata=None
 ):
-    client = chromadb.PersistentClient(path=settings.chroma_dir)
+    chunks = split_text(content)
 
-    collection = client.get_or_create_collection(
-        get_user_collection_name(owner_id)
-    )
+    if not chunks:
+        raise ValueError("Cannot ingest an empty document.")
 
-    chunks = [
-        text[i:i + 1200]
-        for i in range(0, len(text), 1000)
-    ] or [""]
+    metadata = metadata or {}
 
-    collection.upsert(
-        ids=[f"{document_id}-{i}" for i in range(len(chunks))],
-        documents=chunks,
-        metadatas=[
+    delete_query = sql_text("""
+        DELETE FROM procurement_document_chunks
+        WHERE user_id = :user_id
+        AND document_id = :document_id
+    """)
+
+    insert_query = sql_text("""
+        INSERT INTO procurement_document_chunks (
+            id, user_id, document_id,
+            content, metadata, embedding
+        )
+        VALUES (
+            :id, :user_id, :document_id,
+            :content,
+            CAST(:metadata AS JSONB),
+            CAST(:embedding AS extensions.vector)
+        )
+        ON CONFLICT (id)
+        DO UPDATE SET
+            content = EXCLUDED.content,
+            metadata = EXCLUDED.metadata,
+            embedding = EXCLUDED.embedding
+    """)
+
+    with engine.begin() as connection:
+
+        connection.execute(
+            delete_query,
             {
-                **(metadata or {}),
-                "owner_id": int(owner_id),
-                "document_id": document_id,
-                "chunk": i
+                "user_id": owner_id,
+                "document_id": document_id
             }
-            for i in range(len(chunks))
-        ]
-    )
+        )
+
+        for index, chunk in enumerate(chunks):
+
+            embedding = generate_embedding(chunk)
+
+            chunk_metadata = {
+                **metadata,
+                "owner_id": owner_id,
+                "document_id": document_id,
+                "chunk": index
+            }
+
+            connection.execute(
+                insert_query,
+                {
+                    "id": f"{document_id}-{index}",
+                    "user_id": owner_id,
+                    "document_id": document_id,
+                    "content": chunk,
+                    "metadata": json.dumps(
+                        chunk_metadata,
+                        default=str
+                    ),
+                    "embedding": str(embedding)
+                }
+            )
 
     return {
         "status": "INGESTED",
@@ -44,39 +138,55 @@ def ingest_text(
 
 
 def retrieve(query: str, user_id: int, limit: int = 6):
-    try:
-        client = chromadb.PersistentClient(path=settings.chroma_dir)
 
-        collection = client.get_or_create_collection(
-            get_user_collection_name(user_id)
+    query_embedding = generate_embedding(query)
+
+    search_query = sql_text("""
+        SELECT
+            content,
+            metadata,
+            embedding <=> CAST(
+                :query_embedding AS extensions.vector
+            ) AS distance
+        FROM procurement_document_chunks
+        WHERE user_id = :user_id
+        ORDER BY embedding <=> CAST(
+            :query_embedding AS extensions.vector
         )
+        LIMIT :limit
+    """)
 
-        count = collection.count()
+    with engine.connect() as connection:
 
-        if count == 0:
-            return ""
+        results = connection.execute(
+            search_query,
+            {
+                "query_embedding": str(query_embedding),
+                "user_id": user_id,
+                "limit": limit
+            }
+        ).fetchall()
 
-        result = collection.query(
-            query_texts=[query],
-            n_results=min(limit, count),
-            where={"owner_id": int(user_id)}
-        )
-
-        documents = result.get("documents", [[]])[0]
-
-        return "\n\n".join(documents)
-
-    except Exception:
+    if not results:
         return ""
+
+    return "\n\n".join(
+        f"Document Content:\n{row.content}\n"
+        f"Metadata:\n{json.dumps(row.metadata, default=str)}"
+        for row in results
+    )
 
 
 def delete_user_collection(user_id: int):
-    client = chromadb.PersistentClient(path=settings.chroma_dir)
 
-    collection_name = get_user_collection_name(user_id)
+    with engine.begin() as connection:
 
-    try:
-        client.delete_collection(collection_name)
-        return True
-    except Exception:
-        return False
+        connection.execute(
+            sql_text("""
+                DELETE FROM procurement_document_chunks
+                WHERE user_id = :user_id
+            """),
+            {"user_id": user_id}
+        )
+
+    return True
