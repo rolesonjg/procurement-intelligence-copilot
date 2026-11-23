@@ -102,9 +102,7 @@ export default function App() {
 
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
 
-  const currentFileRef = useRef<HTMLInputElement>(null);
-  const historyFileRef = useRef<HTMLInputElement>(null);
-
+  const documentFileRef = useRef<HTMLInputElement>(null);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([
     {
       role: "assistant",
@@ -138,10 +136,9 @@ export default function App() {
     // Documents are core workspace data; surface an error if this request fails.
     const docs = await call("/api/documents", token);
 
-    setCurrent(docs.filter((x: Doc) => x.category === "current_quote"));
-    setHistory(
-      docs.filter((x: Doc) => ["historical", "gmail"].includes(x.category))
-    );
+    setCurrent(docs.filter((x: Doc) => x.category === "document"));
+
+    setHistory([]);
 
     // Gmail is optional. A Gmail-specific error should not block the workspace.
     try {
@@ -176,14 +173,22 @@ export default function App() {
       setError(e.message);
     }
   }
-  async function upload(file: File, category: string) {
+  async function upload(file: File) {
     const fd = new FormData();
-    fd.append("file", file);
-    fd.append("category", category);
-    await call("/api/documents/upload", token, { method: "POST", body: fd });
-    await load();
-  }
 
+    fd.append("file", file);
+
+    const response = await call("/api/documents/upload", token, {
+      method: "POST",
+      body: fd,
+    });
+
+    setError("");
+
+    await load();
+
+    return response;
+  }
   async function sendChat() {
     const message = chatInput.trim();
 
@@ -560,45 +565,32 @@ export default function App() {
                 type="button"
                 className="attachment-button"
                 title="Attach procurement documents"
-                onClick={() => setAttachmentMenuOpen((open) => !open)}
+                onClick={() => documentFileRef.current?.click()}
               >
                 <Paperclip size={19} />
               </button>
-
-              {attachmentMenuOpen && (
-                <div className="attachment-menu">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAttachmentMenuOpen(false);
-                      currentFileRef.current?.click();
-                    }}
-                  >
-                    <FileText size={17} />
-                    <span>
-                      <b>Current vendor quotations</b>
-                      <small>Upload offers to compare</small>
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAttachmentMenuOpen(false);
-                      historyFileRef.current?.click();
-                    }}
-                  >
-                    <Paperclip size={17} />
-                    <span>
-                      <b>Historical & reference documents</b>
-                      <small>
-                        Upload invoices, contracts and past quotations
-                      </small>
-                    </span>
-                  </button>
-                </div>
-              )}
             </div>
+
+            <input
+              ref={documentFileRef}
+              type="file"
+              hidden
+              multiple
+              accept=".pdf,.docx,.txt,.md,.csv,.xlsx"
+              onChange={async (e) => {
+                const files = Array.from(e.target.files || []);
+
+                for (const file of files) {
+                  try {
+                    await upload(file);
+                  } catch (err: any) {
+                    setError(err.message);
+                  }
+                }
+
+                e.currentTarget.value = "";
+              }}
+            />
 
             <input
               ref={currentFileRef}

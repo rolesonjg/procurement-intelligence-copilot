@@ -51,19 +51,97 @@ def login(d:AuthIn,db:Session=Depends(get_db)):
 def me(user:User=Depends(current_user)):return {"id":user.id,"email":user.email,"role":user.role}
 
 @router.post("/documents/upload")
-async def upload(category:str=Form(...),file:UploadFile=File(...),db:Session=Depends(get_db),user:User=Depends(current_user)):
-    if category not in {"current_quote","historical"}:raise HTTPException(400,"Invalid category")
-    suffix=Path(file.filename or "").suffix.lower()
-    if suffix not in SUPPORTED:raise HTTPException(400,f"Allowed types: {', '.join(sorted(SUPPORTED))}")
-    data=await file.read()
-    if len(data)>settings.max_upload_mb*1024*1024:raise HTTPException(413,"File too large")
-    folder=Path(settings.upload_dir)/str(user.id);folder.mkdir(parents=True,exist_ok=True)
-    path=folder/f"{uuid.uuid4().hex}_{Path(file.filename).name}";path.write_bytes(data)
-    try:text=extract_text(str(path))
-    except Exception as exc:raise HTTPException(422,f"Document parsing failed: {type(exc).__name__}")
-    doc=Document(owner_id=user.id,filename=Path(file.filename).name,category=category,status="UPLOADED" if category=="current_quote" else "PENDING_APPROVAL",extracted_text=text,extracted_data=extract_quote_fields(text,file.filename) if category=="current_quote" else extract_basic_fields(text,file.filename))
-    db.add(doc);db.commit();db.refresh(doc)
-    return {"id":doc.id,"filename":doc.filename,"category":doc.category,"status":doc.status,"extracted_data":doc.extracted_data,"text_preview":text[:1000]}
+async def upload(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user)
+):
+    suffix = Path(file.filename or "").suffix.lower()
+
+    if suffix not in SUPPORTED:
+        raise HTTPException(
+            400,
+            f"Allowed types: {', '.join(sorted(SUPPORTED))}"
+        )
+
+    data = await file.read()
+
+    if len(data) > settings.max_upload_mb * 1024 * 1024:
+        raise HTTPException(413, "File too large")
+
+    folder = Path(settings.upload_dir) / str(user.id)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    path = folder / f"{uuid.uuid4().hex}_{Path(file.filename).name}"
+    path.write_bytes(data)
+
+    try:
+        extracted_text = extract_text(str(path))
+
+        # Extract procurement-related fields
+        extracted_data = extract_quote_fields(
+            extracted_text,
+            file.filename
+        )
+
+        if not extracted_data:
+            extracted_data = extract_basic_fields(
+                extracted_text,
+                file.filename
+            )
+
+        # Save document in PostgreSQL
+        doc = Document(
+            owner_id=user.id,
+            filename=Path(file.filename).name,
+            category="document",
+            status="PROCESSING",
+            extracted_text=extracted_text,
+            extracted_data=extracted_data
+        )
+
+        db.add(doc)
+        db.flush()
+
+        # Immediately ingest into the RAG knowledge base
+        ingestion_result = ingest_text(
+            text=extracted_text,
+            document_id=f"user-{user.id}-doc-{doc.id}",
+            owner_id=user.id,
+            metadata={
+                "filename": doc.filename,
+                "source": "uploaded_document"
+            }
+        )
+
+        doc.status = "INGESTED"
+
+        db.commit()
+        db.refresh(doc)
+
+        return {
+            "id": doc.id,
+            "filename": doc.filename,
+            "category": doc.category,
+            "status": doc.status,
+            "message": "Document uploaded and ingested successfully.",
+            "extracted_data": doc.extracted_data,
+            "ingestion": ingestion_result
+        }
+
+    except Exception as exc:
+        db.rollback()
+
+        if path.exists():
+            path.unlink()
+
+        logging.exception("Document ingestion failed")
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Document ingestion failed: {type(exc).__name__}"
+        )
+
 @router.get("/documents")
 def list_docs(category:str|None=None,db:Session=Depends(get_db),user:User=Depends(current_user)):
     q=db.query(Document).filter_by(owner_id=user.id)
