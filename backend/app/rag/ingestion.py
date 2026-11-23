@@ -1,58 +1,110 @@
 import json
 import logging
-from functools import lru_cache
+import math
+from typing import Iterable
 
-from sentence_transformers import SentenceTransformer
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from sqlalchemy import create_engine, text as sql_text
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+# Keep this in sync with the Supabase column: embedding vector(384).
+EMBEDDING_MODEL = "gemini-embedding-001"
+EMBEDDING_DIMENSIONS = 384
+EMBEDDING_BATCH_SIZE = 64
 
 
-# Normalize PostgreSQL URL for psycopg 3
-database_url = settings.database_url
+def _database_url() -> str:
+    url = settings.database_url
 
-if database_url.startswith("postgresql://"):
-    database_url = database_url.replace(
-        "postgresql://", "postgresql+psycopg://", 1
-    )
-elif database_url.startswith("postgres://"):
-    database_url = database_url.replace(
-        "postgres://", "postgresql+psycopg://", 1
-    )
+    if url.startswith("postgresql://"):
+        return url.replace("postgresql://", "postgresql+psycopg://", 1)
+    if url.startswith("postgres://"):
+        return url.replace("postgres://", "postgresql+psycopg://", 1)
+
+    return url
+
 
 engine = create_engine(
-    database_url,
+    _database_url(),
     pool_pre_ping=True,
-    connect_args={
-        "options": "-c search_path=public,extensions"
-    }
+    pool_size=2,
+    max_overflow=1,
+    connect_args={"options": "-c search_path=public,extensions"}
+    if _database_url().startswith("postgresql+psycopg://")
+    else {},
 )
 
 
-@lru_cache(maxsize=1)
-def get_embedding_model():
-    return SentenceTransformer(EMBEDDING_MODEL)
+def get_embedding_model() -> GoogleGenerativeAIEmbeddings:
+    if not settings.google_api_key:
+        raise RuntimeError(
+            "GOOGLE_API_KEY is missing. Set google_api_key in backend .env "
+            "and the GOOGLE_API_KEY environment variable on Render."
+        )
+
+    return GoogleGenerativeAIEmbeddings(
+        model=EMBEDDING_MODEL,
+        google_api_key=settings.google_api_key,
+        output_dimensionality=EMBEDDING_DIMENSIONS,
+    )
+
+
+def _normalize(vector: list[float]) -> list[float]:
+    norm = math.sqrt(sum(value * value for value in vector))
+    if norm == 0:
+        raise ValueError("The embedding API returned a zero-length vector.")
+    if len(vector) != EMBEDDING_DIMENSIONS:
+        raise ValueError(
+            f"Expected {EMBEDDING_DIMENSIONS} embedding dimensions, "
+            f"received {len(vector)}."
+        )
+    return [value / norm for value in vector]
 
 
 def generate_embedding(content: str) -> list[float]:
-    model = get_embedding_model()
-
-    return model.encode(
+    """Create a normalized 384-dimensional embedding for a search query."""
+    vector = get_embedding_model().embed_query(
         content,
-        normalize_embeddings=True
-    ).tolist()
+        task_type="RETRIEVAL_QUERY",
+        output_dimensionality=EMBEDDING_DIMENSIONS,
+    )
+    return _normalize(vector)
 
 
-def split_text(content: str, chunk_size=1200, overlap=200):
+def generate_document_embeddings(contents: list[str]) -> list[list[float]]:
+    """Create normalized document embeddings in API batches."""
+    if not contents:
+        return []
+
+    model = get_embedding_model()
+    vectors: list[list[float]] = []
+
+    for start in range(0, len(contents), EMBEDDING_BATCH_SIZE):
+        batch = contents[start:start + EMBEDDING_BATCH_SIZE]
+        batch_vectors = model.embed_documents(
+            batch,
+            task_type="RETRIEVAL_DOCUMENT",
+            output_dimensionality=EMBEDDING_DIMENSIONS,
+        )
+        vectors.extend(_normalize(vector) for vector in batch_vectors)
+
+    return vectors
+
+
+def split_text(content: str, chunk_size: int = 1200, overlap: int = 200) -> list[str]:
+    if chunk_size <= 0 or overlap < 0 or overlap >= chunk_size:
+        raise ValueError("Require chunk_size > overlap >= 0.")
+
     chunks = []
     start = 0
 
     while start < len(content):
-        chunks.append(content[start:start + chunk_size])
+        chunk = content[start:start + chunk_size].strip()
+        if chunk:
+            chunks.append(chunk)
         start += chunk_size - overlap
 
     return chunks
@@ -62,7 +114,7 @@ def ingest_text(
     content: str,
     document_id: str,
     owner_id: int,
-    metadata=None
+    metadata=None,
 ):
     chunks = split_text(content)
 
@@ -71,49 +123,46 @@ def ingest_text(
 
     metadata = metadata or {}
 
+    # Generate embeddings before deleting old rows. If the API fails, the
+    # previously indexed document remains intact.
+    embeddings = generate_document_embeddings(chunks)
+
     delete_query = sql_text("""
         DELETE FROM procurement_document_chunks
         WHERE user_id = :user_id
-        AND document_id = :document_id
+          AND document_id = :document_id
     """)
 
     insert_query = sql_text("""
         INSERT INTO procurement_document_chunks (
-            id, user_id, document_id,
-            content, metadata, embedding
+            id, user_id, document_id, content, metadata, embedding
         )
         VALUES (
-            :id, :user_id, :document_id,
-            :content,
+            :id, :user_id, :document_id, :content,
             CAST(:metadata AS JSONB),
             CAST(:embedding AS extensions.vector)
         )
         ON CONFLICT (id)
         DO UPDATE SET
+            user_id = EXCLUDED.user_id,
+            document_id = EXCLUDED.document_id,
             content = EXCLUDED.content,
             metadata = EXCLUDED.metadata,
             embedding = EXCLUDED.embedding
     """)
 
     with engine.begin() as connection:
-
         connection.execute(
             delete_query,
-            {
-                "user_id": owner_id,
-                "document_id": document_id
-            }
+            {"user_id": owner_id, "document_id": document_id},
         )
 
-        for index, chunk in enumerate(chunks):
-
-            embedding = generate_embedding(chunk)
-
+        for index, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
             chunk_metadata = {
                 **metadata,
                 "owner_id": owner_id,
                 "document_id": document_id,
-                "chunk": index
+                "chunk": index,
             }
 
             connection.execute(
@@ -123,21 +172,17 @@ def ingest_text(
                     "user_id": owner_id,
                     "document_id": document_id,
                     "content": chunk,
-                    "metadata": json.dumps(
-                        chunk_metadata,
-                        default=str
-                    ),
-                    "embedding": str(embedding)
-                }
+                    "metadata": json.dumps(chunk_metadata, default=str),
+                    "embedding": str(embedding),
+                },
             )
 
-    return {
-        "status": "INGESTED",
-        "chunks": len(chunks)
-    }
+    return {"status": "INGESTED", "chunks": len(chunks)}
 
 
 def retrieve(query: str, user_id: int, limit: int = 6):
+    if limit < 1:
+        raise ValueError("limit must be at least 1.")
 
     query_embedding = generate_embedding(query)
 
@@ -157,14 +202,13 @@ def retrieve(query: str, user_id: int, limit: int = 6):
     """)
 
     with engine.connect() as connection:
-
         results = connection.execute(
             search_query,
             {
                 "query_embedding": str(query_embedding),
                 "user_id": user_id,
-                "limit": limit
-            }
+                "limit": limit,
+            },
         ).fetchall()
 
     if not results:
@@ -178,15 +222,13 @@ def retrieve(query: str, user_id: int, limit: int = 6):
 
 
 def delete_user_collection(user_id: int):
-
     with engine.begin() as connection:
-
         connection.execute(
             sql_text("""
                 DELETE FROM procurement_document_chunks
                 WHERE user_id = :user_id
             """),
-            {"user_id": user_id}
+            {"user_id": user_id},
         )
 
     return True
