@@ -105,7 +105,7 @@ async def upload(
 
         # Immediately ingest into the RAG knowledge base
         ingestion_result = ingest_text(
-            text=extracted_text,
+            content=extracted_text,
             document_id=f"user-{user.id}-doc-{doc.id}",
             owner_id=user.id,
             metadata={
@@ -219,13 +219,13 @@ def approve_doc(doc_id:int,db:Session=Depends(get_db),user:User=Depends(current_
             try: ingest_payload += "\n\n[ATTACHMENT: " + filename + "]\n" + extract_text(str(local_path))
             except Exception: pass
     result = ingest_text(
-    text=ingest_payload,
-    document_id=f"user-{user.id}-doc-{d.id}",
-    owner_id=user.id,
-    metadata={
-        "filename": d.filename,
-        "source": d.category
-    	}
+        content=ingest_payload,
+        document_id=f"user-{user.id}-doc-{d.id}",
+        owner_id=user.id,
+        metadata={
+            "filename": d.filename,
+            "source": d.category
+        }
     )
     d.extracted_text=ingest_payload
     d.status="INGESTED";d.approved_by=user.id;d.approved_at=datetime.now(timezone.utc)
