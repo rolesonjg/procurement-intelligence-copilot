@@ -46,7 +46,7 @@ def search_market(query: str):
             }
             for x in items
         ]
-
+    
         logger.info(
             "Market search completed in %.2f seconds. Results: %d",
             time.perf_counter() - start,
