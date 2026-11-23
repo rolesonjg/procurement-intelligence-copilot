@@ -3,7 +3,6 @@ import { useEffect, useState, useRef } from "react";
 import ReactMarkdown from "react-markdown";
 import {
   Handshake,
-  FileText,
   Paperclip,
   Search,
   ShieldCheck,
@@ -99,8 +98,6 @@ export default function App() {
     [pending, setPending] = useState<any[]>([]),
     [gmail, setGmail] = useState<any>({ connected: false });
   const [activePage, setActivePage] = useState<"home" | "gmail">("home");
-
-  const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
 
   const documentFileRef = useRef<HTMLInputElement>(null);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([
@@ -316,7 +313,7 @@ export default function App() {
   async function resetIngestion() {
     const confirmed = window.confirm(
       "Are you sure you want to reset your ingestion data? " +
-        "All your uploaded quotations, historical documents, Gmail ingestion records, " +
+        "All your uploaded documents, Gmail ingestion records, " +
         "and RAG data will be deleted. This cannot be undone."
     );
 
@@ -592,38 +589,6 @@ export default function App() {
               }}
             />
 
-            <input
-              ref={currentFileRef}
-              type="file"
-              hidden
-              multiple
-              accept=".pdf,.docx,.txt,.md,.csv,.xlsx"
-              onChange={(e) => {
-                Array.from(e.target.files || []).forEach((file) =>
-                  upload(file, "current_quote").catch((err) =>
-                    setError(err.message)
-                  )
-                );
-                e.currentTarget.value = "";
-              }}
-            />
-
-            <input
-              ref={historyFileRef}
-              type="file"
-              hidden
-              multiple
-              accept=".pdf,.docx,.txt,.md,.csv,.xlsx"
-              onChange={(e) => {
-                Array.from(e.target.files || []).forEach((file) =>
-                  upload(file, "historical").catch((err) =>
-                    setError(err.message)
-                  )
-                );
-                e.currentTarget.value = "";
-              }}
-            />
-
             <textarea
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
@@ -687,37 +652,13 @@ export default function App() {
             />
           </label>
         </section> */}
-        {(current.length > 0 || history.length > 0) && (
+        {current.length > 0 && (
           <section className="filepills">
             <div>
-              <b>Current quotations</b>
+              <b>Uploaded documents</b>
               {current.map((d) => (
                 <span className="pill" key={d.id}>
-                  {d.filename}
-                </span>
-              ))}
-            </div>
-            <div>
-              <b>Historical documents</b>
-              {history.map((d) => (
-                <span className="pill" key={d.id}>
                   {d.filename} · {d.status}
-                  {d.status === "PENDING_APPROVAL" && (
-                    <>
-                      <button
-                        className="miniapprove"
-                        onClick={() => reviewDoc(d.id, true)}
-                      >
-                        Approve
-                      </button>
-                      <button
-                        className="minireject"
-                        onClick={() => reviewDoc(d.id, false)}
-                      >
-                        Reject
-                      </button>
-                    </>
-                  )}
                 </span>
               ))}
             </div>
