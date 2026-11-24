@@ -2,7 +2,7 @@ import uuid
 import shutil
 from pathlib import Path
 from datetime import datetime,timezone
-from fastapi import APIRouter,Depends,HTTPException,UploadFile,File,Form
+from fastapi import APIRouter,Depends,HTTPException,UploadFile,File,Form,Request
 from pydantic import BaseModel,EmailStr,Field
 from fastapi.responses import RedirectResponse
 from jose import jwt, JWTError
@@ -32,6 +32,7 @@ class DraftIn(BaseModel): analysis_id:int;recipient:EmailStr;subject:str;body:st
 class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=10000)
     current_document_ids: list[int] = Field(default_factory=list)
+    conversation_id: str | None = None
 
 def event(db,user,typ,obj,action,status,details=None):
     db.add(ApprovalEvent(owner_id=user.id,object_type=typ,object_id=str(obj),action=action,status=status,details=details or {}));db.commit()
@@ -53,9 +54,12 @@ def me(user:User=Depends(current_user)):return {"id":user.id,"email":user.email,
 @router.post("/documents/upload")
 async def upload(
     file: UploadFile = File(...),
+    category: str = Form("document"),
     db: Session = Depends(get_db),
     user: User = Depends(current_user)
 ):
+    if category not in {"current_quote", "historical", "document"}:
+        raise HTTPException(400, "Category must be current_quote, historical, or document")
     suffix = Path(file.filename or "").suffix.lower()
 
     if suffix not in SUPPORTED:
@@ -94,7 +98,7 @@ async def upload(
         doc = Document(
             owner_id=user.id,
             filename=Path(file.filename).name,
-            category="document",
+            category=category,
             status="PROCESSING",
             extracted_text=extracted_text,
             extracted_data=extracted_data
@@ -637,6 +641,7 @@ def send_draft(draft_id:int,db:Session=Depends(get_db),user:User=Depends(current
 @router.post("/chat")
 def chat(
     d: ChatIn,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(current_user)
 ):
@@ -681,16 +686,30 @@ def chat(
             "source_document": doc.filename
         })
 
+    # Client IDs are UUIDs only; the server namespaces them by authenticated user.
+    try:
+        conversation_uuid = str(uuid.UUID(d.conversation_id)) if d.conversation_id else str(uuid.uuid4())
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=422, detail="conversation_id must be a valid UUID")
+
+    thread_id = f"user:{user.id}:conversation:{conversation_uuid}"
+    checkpointer = getattr(request.app.state, "checkpointer", None)
+    if checkpointer is None:
+        raise HTTPException(status_code=503, detail="Persistent conversation memory is unavailable")
+
     try:
 
         result = run_procurement_agent(
             user_id=user.id,
             message=d.message,
-            current_quotes=quotes
+            current_quotes=quotes,
+            checkpointer=checkpointer,
+            thread_id=thread_id,
         )
 
         return {
             "answer": result["answer"],
+            "conversation_id": conversation_uuid,
             "tools_used": result["tools_used"],
             "agents_used": result.get("agents_used", []),
             "routing_reason": result.get("routing_reason", ""),

@@ -13,10 +13,11 @@ import os
 os.environ.setdefault("GOOGLE_GENAI_API_VERSION", "v1beta")
 
 import logging
-from typing import Literal, TypedDict, Any
+from typing import Literal, TypedDict, Any, Annotated
 
 from pydantic import BaseModel, Field
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage, BaseMessage
+from langgraph.graph.message import add_messages
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import StateGraph, START, END
 
@@ -44,6 +45,7 @@ class RouteDecision(BaseModel):
 
 
 class ProcurementState(TypedDict, total=False):
+    messages: Annotated[list[BaseMessage], add_messages]
     user_message: str
     current_quotes: list[dict[str, Any]]
     route: str
@@ -164,7 +166,18 @@ def _run_tool_agent(model, prompt: str, user_message: str, tools: list, max_tool
     return _content_to_text(final.content), used
 
 
-def run_procurement_agent(user_id: int, message: str, current_quotes=None):
+def _conversation_context(messages: list[BaseMessage], limit: int = 12) -> str:
+    """Render recent persisted turns as bounded context for specialist prompts."""
+    lines = []
+    for item in messages[-limit:]:
+        role = "User" if isinstance(item, HumanMessage) else "Assistant"
+        content = _content_to_text(getattr(item, "content", ""))
+        if content:
+            lines.append(f"{role}: {content[:2500]}")
+    return "\n".join(lines)
+
+
+def run_procurement_agent(user_id: int, message: str, current_quotes=None, checkpointer=None, thread_id: str | None = None):
     """Public entry point retained for compatibility with the existing /api/chat route."""
     if settings.llm_provider.lower() != "gemini":
         raise RuntimeError("LLM_PROVIDER must be set to gemini.")
@@ -197,9 +210,11 @@ def run_procurement_agent(user_id: int, message: str, current_quotes=None):
 
     def supervisor_node(state: ProcurementState):
         router = model.with_structured_output(RouteDecision)
+        context = _conversation_context(state.get("messages", []))
         decision = router.invoke([
             SystemMessage(content=SUPERVISOR_PROMPT),
-            HumanMessage(content=state["user_message"]),
+            HumanMessage(content=(f"Recent conversation:\n{context}\n\n"
+                                  f"Current request: {state['user_message']}")),
         ])
         logger.info(
             "Procurement supervisor selected route=%s reason=%s",
@@ -210,46 +225,13 @@ def run_procurement_agent(user_id: int, message: str, current_quotes=None):
 
     def make_specialist_node(agent_name: str):
         def specialist_node(state: ProcurementState):
-            # Quotation comparison is deterministic: if quotation documents were
-            # supplied, run the comparison tool before asking the LLM to interpret it.
-            if agent_name == "quotation_analyst":
-                quotes = state.get("current_quotes") or []
-                comparison_tool = tools_by_name["compare_current_quotations"]
-
-                if quotes:
-                    comparison_result = comparison_tool.invoke({})
-                    used = ["compare_current_quotations"]
-                else:
-                    comparison_result = (
-                        "No current quotations were supplied to this request. "
-                        "Ask the user to upload or select current vendor quotations."
-                    )
-                    used = []
-
-                evidence_message = (
-                    f"User request:\\n{state['user_message']}\\n\\n"
-                    f"Current quotation records supplied to this request: {len(quotes)}\\n"
-                    f"Quotation comparison result (authoritative tool output):\\n"
-                    f"{comparison_result}\\n\\n"
-                    "Analyze only the comparison result above. Do not claim that "
-                    "quotations are missing when records are present. Do not invent "
-                    "missing prices, taxes, quantities, vendor details or terms."
-                )
-
-                result, _ = _run_tool_agent(
-                    model=model,
-                    prompt=SPECIALIST_PROMPTS[agent_name],
-                    user_message=evidence_message,
-                    tools=[],  # prevent duplicate or unnecessary comparison calls
-                )
-            else:
-                result, used = _run_tool_agent(
-                    model=model,
-                    prompt=SPECIALIST_PROMPTS[agent_name],
-                    user_message=state["user_message"],
-                    tools=specialist_tools[agent_name],
-                )
-
+            result, used = _run_tool_agent(
+                model=model,
+                prompt=SPECIALIST_PROMPTS[agent_name],
+                user_message=(f"Recent conversation:\n{_conversation_context(state.get('messages', []))}\n\n"
+                              f"Current request: {state['user_message']}"),
+                tools=specialist_tools[agent_name],
+            )
             return {
                 "specialist_result": result,
                 "tools_used": state.get("tools_used", []) + used,
@@ -260,15 +242,18 @@ def run_procurement_agent(user_id: int, message: str, current_quotes=None):
         """Handle greetings/simple questions without paying for synthesis + critique."""
         response = model.invoke([
             SystemMessage(content=SPECIALIST_PROMPTS["general_assistant"]),
-            HumanMessage(content=state["user_message"]),
+            HumanMessage(content=(f"Recent conversation:\n{_conversation_context(state.get('messages', []))}\n\n"
+                                  f"Current request: {state['user_message']}")),
         ])
-        return {"final_answer": _content_to_text(response.content)}
+        answer = _content_to_text(response.content)
+        return {"final_answer": answer, "messages": [AIMessage(content=answer)]}
 
     def strategist_node(state: ProcurementState):
         response = model.invoke([
             SystemMessage(content=STRATEGIST_PROMPT),
             HumanMessage(content=(
-                f"User request:\n{state['user_message']}\n\n"
+                f"Recent conversation:\n{_conversation_context(state.get('messages', []))}\n\n"
+                f"Current user request:\n{state['user_message']}\n\n"
                 f"Specialist selected: {state.get('route')}\n"
                 f"Specialist findings:\n{state.get('specialist_result', '')}"
             )),
@@ -283,7 +268,8 @@ def run_procurement_agent(user_id: int, message: str, current_quotes=None):
                 f"Proposed answer:\n{state.get('strategy_result', '')}"
             )),
         ])
-        return {"final_answer": _content_to_text(response.content)}
+        answer = _content_to_text(response.content)
+        return {"final_answer": answer, "messages": [AIMessage(content=answer)]}
 
     def route_after_supervisor(state: ProcurementState) -> str:
         return state["route"]
@@ -319,12 +305,14 @@ def run_procurement_agent(user_id: int, message: str, current_quotes=None):
     graph_builder.add_edge("negotiation_strategist", "coach_critic")
     graph_builder.add_edge("coach_critic", END)
 
-    graph = graph_builder.compile()
+    graph = graph_builder.compile(checkpointer=checkpointer)
+    invoke_config = {"configurable": {"thread_id": thread_id}} if thread_id else None
     result = graph.invoke({
+        "messages": [HumanMessage(content=message)],
         "user_message": message,
         "current_quotes": current_quotes or [],
         "tools_used": [],
-    })
+    }, config=invoke_config)
 
     return {
         "answer": result.get("final_answer") or result.get("strategy_result") or "I could not prepare a response.",
