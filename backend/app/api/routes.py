@@ -651,7 +651,7 @@ def chat(
             .filter(
                 Document.owner_id == user.id,
                 Document.id.in_(d.current_document_ids),
-                Document.category == "current_quote",
+                Document.category.in_(["current_quote", "document"]),
                 Document.status.in_(["UPLOADED", "INGESTED"])
             )
             .all()
