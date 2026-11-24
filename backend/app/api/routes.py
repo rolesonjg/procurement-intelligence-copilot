@@ -692,6 +692,8 @@ def chat(
         return {
             "answer": result["answer"],
             "tools_used": result["tools_used"],
+            "agents_used": result.get("agents_used", []),
+            "routing_reason": result.get("routing_reason", ""),
             "current_quotations_available": bool(quotes)
         }
 

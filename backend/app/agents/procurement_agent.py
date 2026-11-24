@@ -1,157 +1,309 @@
+"""LangGraph multi-agent orchestration for Procurement Intelligence Copilot.
+
+Flow:
+    supervisor -> specialist -> negotiation_strategist -> coach_critic -> END
+
+The supervisor selects one specialist per request. The specialist can call only
+its assigned tools. The strategist converts specialist findings into actionable
+procurement advice, and the critic checks the final answer for unsupported claims
+and confidentiality leaks.
+"""
+
 import os
 os.environ.setdefault("GOOGLE_GENAI_API_VERSION", "v1beta")
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_google_genai import ChatGoogleGenerativeAI
 
-from langgraph.graph import StateGraph, MessagesState, START, END
-from langgraph.prebuilt import ToolNode, tools_condition
+import logging
+from typing import Literal, TypedDict, Any
+
+from pydantic import BaseModel, Field
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langgraph.graph import StateGraph, START, END
 
 from app.core.config import settings
 from app.agents.tools import build_procurement_tools
 
+logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = """
-You are Procurement Intelligence Copilot.
+AgentRoute = Literal[
+    "quotation_analyst",
+    "market_analyst",
+    "historical_analyst",
+    "supplier_simulator",
+    "general_assistant",
+]
 
-You are a conversational AI assistant specialized in:
 
-- Procurement
-- Vendor management
-- Quotation comparison
-- Supplier negotiations
-- Purchase orders
-- Payment terms
-- Historical procurement analysis
-- Market research
+class RouteDecision(BaseModel):
+    """Structured supervisor decision."""
 
-YOUR RESPONSIBILITIES:
+    route: AgentRoute = Field(
+        description="The single most appropriate specialist for the user's request."
+    )
+    reason: str = Field(description="Short explanation for the routing decision.")
 
-1. Understand every user message.
 
-2. Decide whether you need to call a tool.
+class ProcurementState(TypedDict, total=False):
+    user_message: str
+    current_quotes: list[dict[str, Any]]
+    route: str
+    route_reason: str
+    specialist_result: str
+    strategy_result: str
+    final_answer: str
+    tools_used: list[str]
 
-3. Use search_knowledge_base when historical procurement
-   information is required.
 
-4. Use compare_current_quotations when current quotations
-   need to be compared.
+SUPERVISOR_PROMPT = """
+You are the supervisor of a procurement multi-agent system. Select exactly one
+specialist for the user's request.
 
-5. Use search_market_information when external market
-   information is required.
+Routing rules:
+- quotation_analyst: compare, rank, or inspect uploaded/current vendor quotations.
+- market_analyst: public market prices, benchmarks, market trends, or external research.
+- historical_analyst: prior contracts, purchase orders, invoices, supplier performance,
+  historical prices, or previous negotiations.
+- supplier_simulator: the user explicitly asks to role-play, simulate, or practise a
+  negotiation with a supplier.
+- general_assistant: greetings, clarification, general procurement questions, or
+  requests that do not require the specialist capabilities above.
 
-6. Use get_vendor_history when vendor-specific historical
-   information is requested.
-
-7. If the user greets you, respond naturally.
-
-8. If information is missing, ask the user a follow-up question.
-
-9. If the user asks something unrelated to procurement,
-   politely explain your specialization.
-
-10. Never invent prices, vendor information, historical
-    evidence or savings.
-
-11. Clearly distinguish retrieved evidence from recommendations.
-
-12. Never expose confidential buyer constraints or private
-    negotiation notes.
-
-IMPORTANT:
-
-Do not generate a negotiation report for every message.
-
-Only perform analysis when the user's request requires it.
-
-You decide which tools to call. Do not call tools unnecessarily.
+Choose only one route. Do not invent facts. Prefer general_assistant when the intent
+is ambiguous and ask a clarification question rather than guessing.
 """
 
+SPECIALIST_PROMPTS = {
+    "quotation_analyst": """You are the Quotation Analyst. Compare only the current quotations
+provided by the user. Use compare_current_quotations when relevant. Consider total
+landed cost, quantity, unit, currency, taxes, shipping, warranty, installation,
+payment terms and delivery. Identify missing or non-comparable fields. Never declare
+a winner when key assumptions make the comparison unreliable. Do not invent values.""",
+    "market_analyst": """You are the Market Analyst. Research public market information using
+search_market_information. Clearly label public market findings, estimates and
+unverified information. Include source details returned by the tool. Do not present
+an estimate as a verified supplier quote or company purchase price.""",
+    "historical_analyst": """You are the Historical Procurement Analyst. Use search_knowledge_base
+and get_vendor_history to retrieve relevant approved company documents. Cite document
+names or evidence returned by retrieval where available. Distinguish historical facts
+from recommendations. Never fabricate historical prices or supplier performance.""",
+    "supplier_simulator": """You are a Supplier Negotiation Simulator. Role-play as a realistic supplier
+based only on the information the user provides. Do not claim to be a real supplier
+or invent confidential buyer limits. Challenge the buyer with plausible objections
+and respond to their negotiation statements. Keep the simulation clearly labelled.""",
+    "general_assistant": """You are a procurement-focused assistant. Respond naturally to greetings
+and general procurement questions. If required information is missing, ask one concise
+clarifying question. Do not generate a full negotiation report unless requested.""",
+}
 
-def run_procurement_agent(
-    user_id: int,
-    message: str,
-    current_quotes=None
-):
+STRATEGIST_PROMPT = """You are the Procurement Negotiation Strategist. Convert the specialist's
+findings into a practical buyer-side recommendation. Structure the response where
+useful: findings, negotiation leverage, recommended talking points, concessions to
+request (warranty, delivery, payment terms, bonus services), risks and next steps.
+Clearly separate evidence from recommendations. Never invent prices, savings,
+benchmarks or historical evidence. NEVER reveal or infer the buyer's confidential
+walk-away price, maximum budget or private negotiation constraints in supplier-facing
+content. If the specialist lacks evidence, state the limitation."""
 
+CRITIC_PROMPT = """You are the Coach/Critic agent. Review the proposed answer for factual support,
+logical consistency, procurement relevance and confidentiality. Remove unsupported
+claims, fabricated numbers, and any buyer walk-away price, maximum acceptable price,
+internal budget ceiling or private negotiation note. Preserve useful evidence and
+source names. If information is insufficient, say so explicitly. Return only the
+corrected answer; do not describe your review process."""
+
+
+def _content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            item.get("text", "")
+            for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+    return str(content)
+
+
+def _run_tool_agent(model, prompt: str, user_message: str, tools: list, max_tool_rounds: int = 4):
+    """Run a bounded tool-calling loop for one specialist."""
+    messages = [SystemMessage(content=prompt), HumanMessage(content=user_message)]
+    tools_by_name = {tool.name: tool for tool in tools}
+    used: list[str] = []
+    model_with_tools = model.bind_tools(tools) if tools else model
+
+    for _ in range(max_tool_rounds + 1):
+        response = model_with_tools.invoke(messages)
+        messages.append(response)
+        calls = getattr(response, "tool_calls", None) or []
+        if not calls:
+            return _content_to_text(response.content), used
+
+        for call in calls:
+            name = call.get("name")
+            args = call.get("args", {})
+            call_id = call.get("id", "")
+            selected_tool = tools_by_name.get(name)
+            if selected_tool is None:
+                output = f"Tool '{name}' is not available to this specialist."
+            else:
+                try:
+                    output = selected_tool.invoke(args)
+                    used.append(name)
+                except Exception as exc:  # keep tool failure visible to the agent
+                    logger.exception("Specialist tool failed: %s", name)
+                    output = f"Tool execution failed ({type(exc).__name__}). Do not invent its result."
+
+            messages.append(
+                ToolMessage(content=str(output), tool_call_id=call_id)
+            )
+
+    # One final non-tool response after the bounded tool loop.
+    final = model.invoke(messages + [SystemMessage(
+        content="Stop calling tools. Summarize only the evidence already returned."
+    )])
+    return _content_to_text(final.content), used
+
+
+def run_procurement_agent(user_id: int, message: str, current_quotes=None):
+    """Public entry point retained for compatibility with the existing /api/chat route."""
     if settings.llm_provider.lower() != "gemini":
         raise RuntimeError("LLM_PROVIDER must be set to gemini.")
-
     if not settings.google_api_key:
         raise RuntimeError("GOOGLE_API_KEY is missing.")
 
     model = ChatGoogleGenerativeAI(
         model=settings.gemini_model,
         google_api_key=settings.google_api_key,
-        temperature=0.2
+        temperature=0.2,
     )
 
-    tools = build_procurement_tools(
+    all_tools = build_procurement_tools(
         user_id=user_id,
-        current_quotes=current_quotes
+        current_quotes=current_quotes or [],
     )
+    tools_by_name = {tool.name: tool for tool in all_tools}
 
-    model_with_tools = model.bind_tools(tools)
+    # Tool access is deliberately scoped by specialist.
+    specialist_tools = {
+        "quotation_analyst": [tools_by_name["compare_current_quotations"]],
+        "market_analyst": [tools_by_name["search_market_information"]],
+        "historical_analyst": [
+            tools_by_name["search_knowledge_base"],
+            tools_by_name["get_vendor_history"],
+        ],
+        "supplier_simulator": [],
+        "general_assistant": [],
+    }
 
-    def assistant_node(state: MessagesState):
-
-        response = model_with_tools.invoke(
-            [
-                SystemMessage(content=SYSTEM_PROMPT)
-            ] + state["messages"]
+    def supervisor_node(state: ProcurementState):
+        router = model.with_structured_output(RouteDecision)
+        decision = router.invoke([
+            SystemMessage(content=SUPERVISOR_PROMPT),
+            HumanMessage(content=state["user_message"]),
+        ])
+        logger.info(
+            "Procurement supervisor selected route=%s reason=%s",
+            decision.route,
+            decision.reason,
         )
+        return {"route": decision.route, "route_reason": decision.reason}
 
-        return {
-            "messages": [response]
-        }
+    def make_specialist_node(agent_name: str):
+        def specialist_node(state: ProcurementState):
+            result, used = _run_tool_agent(
+                model=model,
+                prompt=SPECIALIST_PROMPTS[agent_name],
+                user_message=state["user_message"],
+                tools=specialist_tools[agent_name],
+            )
+            return {
+                "specialist_result": result,
+                "tools_used": state.get("tools_used", []) + used,
+            }
+        return specialist_node
 
-    graph_builder = StateGraph(MessagesState)
+    def general_assistant_node(state: ProcurementState):
+        """Handle greetings/simple questions without paying for synthesis + critique."""
+        response = model.invoke([
+            SystemMessage(content=SPECIALIST_PROMPTS["general_assistant"]),
+            HumanMessage(content=state["user_message"]),
+        ])
+        return {"final_answer": _content_to_text(response.content)}
 
-    graph_builder.add_node("assistant", assistant_node)
+    def strategist_node(state: ProcurementState):
+        response = model.invoke([
+            SystemMessage(content=STRATEGIST_PROMPT),
+            HumanMessage(content=(
+                f"User request:\n{state['user_message']}\n\n"
+                f"Specialist selected: {state.get('route')}\n"
+                f"Specialist findings:\n{state.get('specialist_result', '')}"
+            )),
+        ])
+        return {"strategy_result": _content_to_text(response.content)}
 
-    graph_builder.add_node(
-        "tools",
-        ToolNode(tools)
-    )
+    def critic_node(state: ProcurementState):
+        response = model.invoke([
+            SystemMessage(content=CRITIC_PROMPT),
+            HumanMessage(content=(
+                f"User request:\n{state['user_message']}\n\n"
+                f"Proposed answer:\n{state.get('strategy_result', '')}"
+            )),
+        ])
+        return {"final_answer": _content_to_text(response.content)}
 
-    graph_builder.add_edge(START, "assistant")
+    def route_after_supervisor(state: ProcurementState) -> str:
+        return state["route"]
 
+    graph_builder = StateGraph(ProcurementState)
+    graph_builder.add_node("supervisor", supervisor_node)
+    for agent_name in SPECIALIST_PROMPTS:
+        graph_builder.add_node(agent_name, make_specialist_node(agent_name))
+    graph_builder.add_node("general_response", general_assistant_node)
+    graph_builder.add_node("negotiation_strategist", strategist_node)
+    graph_builder.add_node("coach_critic", critic_node)
+
+    graph_builder.add_edge(START, "supervisor")
     graph_builder.add_conditional_edges(
-        "assistant",
-        tools_condition,
+        "supervisor",
+        route_after_supervisor,
         {
-            "tools": "tools",
-            END: END
-        }
+            "quotation_analyst": "quotation_analyst",
+            "market_analyst": "market_analyst",
+            "historical_analyst": "historical_analyst",
+            "supplier_simulator": "supplier_simulator",
+            "general_assistant": "general_response",
+        },
     )
-
-    graph_builder.add_edge("tools", "assistant")
+    for agent_name in (
+        "quotation_analyst",
+        "market_analyst",
+        "historical_analyst",
+        "supplier_simulator",
+    ):
+        graph_builder.add_edge(agent_name, "negotiation_strategist")
+    graph_builder.add_edge("general_response", END)
+    graph_builder.add_edge("negotiation_strategist", "coach_critic")
+    graph_builder.add_edge("coach_critic", END)
 
     graph = graph_builder.compile()
-
     result = graph.invoke({
-        "messages": [
-            HumanMessage(content=message)
-        ]
+        "user_message": message,
+        "current_quotes": current_quotes or [],
+        "tools_used": [],
     })
 
-    final_message = result["messages"][-1]
-
-    tools_used = []
-
-    for msg in result["messages"]:
-        for call in getattr(msg, "tool_calls", []) or []:
-            tools_used.append(call["name"])
-
-    content = final_message.content
-
-    if isinstance(content, list):
-        content = "\n".join(
-            item.get("text", "")
-            for item in content
-            if isinstance(item, dict) and item.get("type") == "text"
-        )
-
     return {
-        "answer": str(content),
-        "tools_used": tools_used
+        "answer": result.get("final_answer") or result.get("strategy_result") or "I could not prepare a response.",
+        "tools_used": result.get("tools_used", []),
+        "agents_used": (
+            ["supervisor", "general_assistant"]
+            if result.get("route") == "general_assistant"
+            else [
+                "supervisor",
+                result.get("route", "general_assistant"),
+                "negotiation_strategist",
+                "coach_critic",
+            ]
+        ),
+        "routing_reason": result.get("route_reason", ""),
     }
