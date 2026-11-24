@@ -210,12 +210,46 @@ def run_procurement_agent(user_id: int, message: str, current_quotes=None):
 
     def make_specialist_node(agent_name: str):
         def specialist_node(state: ProcurementState):
-            result, used = _run_tool_agent(
-                model=model,
-                prompt=SPECIALIST_PROMPTS[agent_name],
-                user_message=state["user_message"],
-                tools=specialist_tools[agent_name],
-            )
+            # Quotation comparison is deterministic: if quotation documents were
+            # supplied, run the comparison tool before asking the LLM to interpret it.
+            if agent_name == "quotation_analyst":
+                quotes = state.get("current_quotes") or []
+                comparison_tool = tools_by_name["compare_current_quotations"]
+
+                if quotes:
+                    comparison_result = comparison_tool.invoke({})
+                    used = ["compare_current_quotations"]
+                else:
+                    comparison_result = (
+                        "No current quotations were supplied to this request. "
+                        "Ask the user to upload or select current vendor quotations."
+                    )
+                    used = []
+
+                evidence_message = (
+                    f"User request:\\n{state['user_message']}\\n\\n"
+                    f"Current quotation records supplied to this request: {len(quotes)}\\n"
+                    f"Quotation comparison result (authoritative tool output):\\n"
+                    f"{comparison_result}\\n\\n"
+                    "Analyze only the comparison result above. Do not claim that "
+                    "quotations are missing when records are present. Do not invent "
+                    "missing prices, taxes, quantities, vendor details or terms."
+                )
+
+                result, _ = _run_tool_agent(
+                    model=model,
+                    prompt=SPECIALIST_PROMPTS[agent_name],
+                    user_message=evidence_message,
+                    tools=[],  # prevent duplicate or unnecessary comparison calls
+                )
+            else:
+                result, used = _run_tool_agent(
+                    model=model,
+                    prompt=SPECIALIST_PROMPTS[agent_name],
+                    user_message=state["user_message"],
+                    tools=specialist_tools[agent_name],
+                )
+
             return {
                 "specialist_result": result,
                 "tools_used": state.get("tools_used", []) + used,
