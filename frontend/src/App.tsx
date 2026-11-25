@@ -100,16 +100,54 @@ export default function App() {
   const [activePage, setActivePage] = useState<"home" | "gmail">("home");
 
   const documentFileRef = useRef<HTMLInputElement>(null);
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([
-    {
-      role: "assistant",
-      content:
-        "Hello! I'm your Procurement Intelligence Copilot. I can help you analyse quotations, research suppliers, retrieve historical procurement information and prepare negotiation strategies. What would you like to work on?",
-    },
-  ]);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>(() => {
+    try {
+      const saved = sessionStorage.getItem("pc_chat_messages");
+      if (saved) return JSON.parse(saved) as ChatMessage[];
+    } catch {
+      sessionStorage.removeItem("pc_chat_messages");
+    }
+    return [
+      {
+        role: "assistant",
+        content:
+          "Hello! I'm your Procurement Intelligence Copilot. I can help you analyse quotations, research suppliers, retrieve historical procurement information and prepare negotiation strategies. What would you like to work on?",
+      },
+    ];
+  });
 
+  const [conversationId, setConversationId] = useState<string>(
+    () => sessionStorage.getItem("pc_conversation_id") || ""
+  );
   const [chatInput, setChatInput] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
+
+  // Keep the active conversation ID and visible transcript across page refreshes.
+  useEffect(() => {
+    if (conversationId) {
+      sessionStorage.setItem("pc_conversation_id", conversationId);
+    } else {
+      sessionStorage.removeItem("pc_conversation_id");
+    }
+  }, [conversationId]);
+
+  useEffect(() => {
+    sessionStorage.setItem("pc_chat_messages", JSON.stringify(chatMessages));
+  }, [chatMessages]);
+
+  function startNewConversation() {
+    const nextId = crypto.randomUUID();
+    setConversationId(nextId);
+    setChatMessages([
+      {
+        role: "assistant",
+        content:
+          "Hello! I'm your Procurement Intelligence Copilot. I can help you analyse quotations, research suppliers, retrieve historical procurement information and prepare negotiation strategies. What would you like to work on?",
+      },
+    ]);
+    setChatInput("");
+    setError("");
+  }
   const [result, setResult] = useState<any>(null),
     [vendor, setVendor] = useState(""),
     [after, setAfter] = useState(""),
@@ -206,8 +244,13 @@ export default function App() {
         body: JSON.stringify({
           message,
           current_document_ids: current.map((doc) => doc.id),
+          ...(conversationId ? { conversation_id: conversationId } : {}),
         }),
       });
+
+      if (response.conversation_id) {
+        setConversationId(response.conversation_id);
+      }
 
       setChatMessages((previous) => [
         ...previous,
@@ -478,6 +521,16 @@ export default function App() {
           <button
             onClick={() => {
               localStorage.removeItem("pc_token");
+              sessionStorage.removeItem("pc_conversation_id");
+              sessionStorage.removeItem("pc_chat_messages");
+              setConversationId("");
+              setChatMessages([
+                {
+                  role: "assistant",
+                  content:
+                    "Hello! I'm your Procurement Intelligence Copilot. I can help you analyse quotations, research suppliers, retrieve historical procurement information and prepare negotiation strategies. What would you like to work on?",
+                },
+              ]);
               setToken("");
             }}
           >
@@ -512,10 +565,19 @@ export default function App() {
               </p>
             </div>
 
-            <span className="agent-status">
-              <span className="status-dot"></span>
-              AI Agent
-            </span>
+            <div className="row">
+              <button
+                className="outline"
+                type="button"
+                onClick={startNewConversation}
+              >
+                New chat
+              </button>
+              <span className="agent-status">
+                <span className="status-dot"></span>
+                AI Agent
+              </span>
+            </div>
           </div>
 
           <div className="chat-messages">
