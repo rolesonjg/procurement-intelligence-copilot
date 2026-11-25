@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     gmail_scopes: str = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"
     frontend_url: str = "http://localhost:5173"
     max_upload_mb: int = 20
+    langsmith_tracing: bool = False
+    langsmith_api_key: str | None = None
+    langsmith_endpoint: str = "https://api.smith.langchain.com"
+    langsmith_project: str = "procurement-copilot"
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 settings = Settings()

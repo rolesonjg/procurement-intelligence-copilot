@@ -149,10 +149,15 @@ def _run_tool_agent(model, prompt: str, user_message: str, tools: list, max_tool
                 output = f"Tool '{name}' is not available to this specialist."
             else:
                 try:
+                    tool_started = __import__("time").perf_counter()
                     output = selected_tool.invoke(args)
                     used.append(name)
+                    logger.info(
+                        "Agent tool completed tool=%s duration_ms=%.1f",
+                        name, (__import__("time").perf_counter() - tool_started) * 1000,
+                    )
                 except Exception as exc:  # keep tool failure visible to the agent
-                    logger.exception("Specialist tool failed: %s", name)
+                    logger.exception("Specialist tool failed tool=%s", name)
                     output = f"Tool execution failed ({type(exc).__name__}). Do not invent its result."
 
             messages.append(
@@ -216,11 +221,7 @@ def run_procurement_agent(user_id: int, message: str, current_quotes=None, check
             HumanMessage(content=(f"Recent conversation:\n{context}\n\n"
                                   f"Current request: {state['user_message']}")),
         ])
-        logger.info(
-            "Procurement supervisor selected route=%s reason=%s",
-            decision.route,
-            decision.reason,
-        )
+        logger.info("Agent routing completed route=%s", decision.route)
         return {"route": decision.route, "route_reason": decision.reason}
 
     def make_specialist_node(agent_name: str):
@@ -306,7 +307,17 @@ def run_procurement_agent(user_id: int, message: str, current_quotes=None, check
     graph_builder.add_edge("coach_critic", END)
 
     graph = graph_builder.compile(checkpointer=checkpointer)
-    invoke_config = {"configurable": {"thread_id": thread_id}} if thread_id else None
+    invoke_config = {
+        "configurable": {"thread_id": thread_id} if thread_id else {},
+        "run_name": "procurement_copilot_graph",
+        "tags": ["procurement-copilot", "multi-agent", "langgraph"],
+        "metadata": {
+            "component": "procurement_copilot",
+            "llm_provider": settings.llm_provider,
+            "graph_version": "2",
+            "has_current_quotes": bool(current_quotes),
+        },
+    }
     result = graph.invoke({
         "messages": [HumanMessage(content=message)],
         "user_message": message,

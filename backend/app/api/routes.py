@@ -718,9 +718,9 @@ def chat(
 
     except Exception as exc:
 
-        logging.exception("Procurement agent failed")
+        logging.exception("Procurement agent failed; request_id=%s", getattr(request.state, "request_id", "-"))
 
         raise HTTPException(
             status_code=502,
-            detail=f"AI agent failed: {type(exc).__name__}: {exc}"
+            detail="The procurement assistant could not complete this request. Please try again."
         )
