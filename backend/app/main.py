@@ -14,7 +14,7 @@ from langgraph.checkpoint.postgres import PostgresSaver
 
 from app.core.config import settings
 from app.database.db import Base, engine, get_db
-
+from langsmith import traceable
 logger = logging.getLogger(__name__)
 
 
@@ -115,6 +115,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(router)
+
+
+
+
+@traceable(
+    name="render-langsmith-connectivity-test",
+    project_name="procurement-copilot"
+)
+def test_langsmith():
+    return {"status": "LangSmith tracing successful"}
+
+
+@app.get("/api/debug/langsmith")
+async def debug_langsmith():
+    return test_langsmith()
 
 
 @app.middleware("http")
