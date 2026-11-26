@@ -14,9 +14,38 @@ from langgraph.checkpoint.postgres import PostgresSaver
 
 from app.core.config import settings
 from app.database.db import Base, engine, get_db
-from app.api.routes import router
 
 logger = logging.getLogger(__name__)
+
+
+def configure_langsmith_environment() -> bool:
+    """Set LangSmith environment before importing LangChain-based API routes."""
+    if not settings.langsmith_tracing:
+        logger.warning("LangSmith tracing disabled: LANGSMITH_TRACING is false")
+        return False
+
+    if not settings.langsmith_api_key:
+        logger.error("LangSmith tracing requested but LANGSMITH_API_KEY is missing")
+        return False
+
+    os.environ["LANGSMITH_TRACING"] = "true"
+    os.environ["LANGSMITH_API_KEY"] = settings.langsmith_api_key
+    os.environ["LANGSMITH_ENDPOINT"] = settings.langsmith_endpoint
+    os.environ["LANGSMITH_PROJECT"] = settings.langsmith_project
+
+    logger.warning(
+        "LangSmith configured: enabled=%s api_key_present=%s project=%s",
+        settings.langsmith_tracing,
+        bool(settings.langsmith_api_key),
+        settings.langsmith_project,
+    )
+    return True
+
+
+# Configure tracing before importing routes/agents that use LangChain.
+LANGSMITH_CONFIGURED = configure_langsmith_environment()
+
+from app.api.routes import router
 
 request_id_var: ContextVar[str] = ContextVar("request_id", default="-")
 
@@ -30,19 +59,13 @@ class RequestIdFilter(logging.Filter):
 
 
 def configure_observability() -> None:
-    """Configure LangSmith from settings; tracing is explicitly opt-in."""
-    if not settings.langsmith_tracing:
-        logger.info("LangSmith tracing is disabled")
-        return
-    if not settings.langsmith_api_key:
-        logger.warning("LangSmith tracing requested but LANGSMITH_API_KEY is missing")
-        return
-
-    os.environ["LANGSMITH_TRACING"] = "true"
-    os.environ["LANGSMITH_API_KEY"] = settings.langsmith_api_key
-    os.environ["LANGSMITH_ENDPOINT"] = settings.langsmith_endpoint
-    os.environ["LANGSMITH_PROJECT"] = settings.langsmith_project
-    logger.info("LangSmith tracing enabled for project=%s", settings.langsmith_project)
+    """Confirm the module-level LangSmith configuration during startup."""
+    if LANGSMITH_CONFIGURED:
+        logger.info("LangSmith tracing ready for project=%s", settings.langsmith_project)
+    elif settings.langsmith_tracing:
+        logger.error("LangSmith tracing is not configured; check Render environment variables")
+    else:
+        logger.warning("LangSmith tracing is disabled")
 
 
 # Install the filter on root handlers after basic logging configuration is available.
