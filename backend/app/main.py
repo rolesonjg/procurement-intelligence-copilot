@@ -123,16 +123,13 @@ app.include_router(router)
 
 @app.get("/api/debug/langsmith")
 def debug_langsmith():
-    """
-    TEMPORARY diagnostic endpoint.
-    Tests LangSmith authentication, project access, and direct run submission.
-    Remove this endpoint after debugging.
-    """
+    """Temporary LangSmith connectivity diagnostic."""
+
     if not settings.langsmith_api_key:
         return {
             "status": "failed",
             "step": "configuration",
-            "error": "LangSmith API key is not configured",
+            "error": "LangSmith API key is missing",
         }
 
     client = None
@@ -140,87 +137,77 @@ def debug_langsmith():
     project_name = settings.langsmith_project
 
     try:
-        # 1. Create a client using the same settings as the deployed application.
+        # 1. Initialize client
         client = Client(
             api_url=settings.langsmith_endpoint,
             api_key=settings.langsmith_api_key,
         )
 
-        # 2. Verify authentication and access to the configured project.
-        projects = [
-                project
-                for project in client.list_projects()
-                if project.name == project_name
+        # 2. Verify project access
+        projects = list(client.list_projects())
+
+        matching_projects = [
+            project for project in projects
+            if project.name == project_name
         ]
-        if not projects:
-            logger.error(
-                "LangSmith diagnostic: authenticated, but project not found: %s",
-                project_name,
-            )
+
+        if not matching_projects:
             return {
                 "status": "failed",
                 "step": "project_access",
-                "authentication": "client_initialized",
-                "project": project_name,
-                "error": "No matching project was returned. Check project name and workspace access.",
+                "error": f"Project {project_name} not found",
             }
 
-        # 3. Submit a test run directly through the LangSmith SDK.
-        started_at = datetime.now(timezone.utc)
+        # 3. Create a completed test run
+        now = datetime.now(timezone.utc)
+
         client.create_run(
             id=run_id,
             name="render-langsmith-connectivity-test",
             run_type="chain",
-            inputs={"diagnostic": "Render to LangSmith connectivity test"},
+            inputs={"test": "Render connectivity"},
+            outputs={"status": "success"},
             project_name=project_name,
-            start_time=started_at,
+            start_time=now,
+            end_time=now,
         )
 
-        client.update_run(
-            run_id=run_id,
-            outputs={"status": "LangSmith run submitted from Render"},
-            end_time=datetime.now(timezone.utc),
-        )
-
-        # Ensure queued SDK requests are sent before checking the run.
+        # 4. Flush pending trace submissions
         client.flush()
 
-        # 4. Confirm the run can be read back.
-        submitted_run = client.read_run(run_id)
-
         logger.info(
-            "LangSmith diagnostic succeeded: project=%s run_id=%s",
+            "LangSmith test run submitted: project=%s run_id=%s",
             project_name,
             run_id,
         )
+
         return {
             "status": "success",
             "authentication": "success",
             "project_access": "success",
-            "trace_submission": "success",
-            "trace_readback": "success" if submitted_run else "not_confirmed",
+            "trace_submission": "submitted",
             "project": project_name,
             "test_run_id": str(run_id),
         }
 
     except Exception as exc:
         logger.exception(
-            "LangSmith diagnostic failed at or after SDK request; exception_type=%s",
+            "LangSmith diagnostic failed: %s",
             type(exc).__name__,
         )
+
         return {
             "status": "failed",
             "error_type": type(exc).__name__,
-            "error": "LangSmith diagnostic failed. Check Render logs for the detailed exception.",
+            "error": "Check Render logs for details.",
         }
 
     finally:
-        if client is not None:
+        if client:
             try:
                 client.close()
             except Exception:
-                logger.warning("Could not close LangSmith diagnostic client")
-
+                logger.warning("LangSmith client close failed")
 
 @app.middleware("http")
 async def request_context_middleware(request: Request, call_next):
