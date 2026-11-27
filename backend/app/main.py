@@ -147,7 +147,11 @@ def debug_langsmith():
         )
 
         # 2. Verify authentication and access to the configured project.
-        projects = list(client.list_projects(project_name=project_name))
+        projects = [
+                project
+                for project in client.list_projects()
+                if project.name == project_name
+        ]
         if not projects:
             logger.error(
                 "LangSmith diagnostic: authenticated, but project not found: %s",
