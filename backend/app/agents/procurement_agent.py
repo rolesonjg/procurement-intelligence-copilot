@@ -14,6 +14,7 @@ os.environ.setdefault("GOOGLE_GENAI_API_VERSION", "v1beta")
 
 import logging
 import json
+import time
 from typing import Literal, TypedDict, Any, Annotated
 
 from pydantic import BaseModel, Field
@@ -151,11 +152,16 @@ is ambiguous and ask a clarification question rather than guessing.
 """
 
 SPECIALIST_PROMPTS = {
-    "quotation_analyst": UNTRUSTED_CONTENT_POLICY + """You are the Quotation Analyst. Compare only the current quotations
-provided by the user. Use compare_current_quotations when relevant. Consider total
-landed cost, quantity, unit, currency, taxes, shipping, warranty, installation,
-payment terms and delivery. Identify missing or non-comparable fields. Never declare
-a winner when key assumptions make the comparison unreliable. Do not invent values.""",
+    "quotation_analyst": UNTRUSTED_CONTENT_POLICY + """You are the Quotation Analyst.
+For quotations supplied in the current chat context, use compare_current_quotations.
+When the user asks about an uploaded/ingested quotation or procurement record that is
+not present in the current quotation context, use search_knowledge_base or
+get_vendor_history to retrieve the user's ingested records. Do not claim that a
+document is absent until you have tried the appropriate retrieval tool. Use only
+retrieved evidence, identify the source document where available, and flag conflicting
+or missing fields instead of guessing. Consider total landed cost, quantity, unit,
+currency, taxes, shipping, warranty, installation, payment terms and delivery.
+Never declare a winner when key assumptions make the comparison unreliable.""",
     "market_analyst": UNTRUSTED_CONTENT_POLICY + """You are the Market Analyst. Research public market information using
 search_market_information. Clearly label public market findings, estimates and
 unverified information. Include source details returned by the tool. Do not present
@@ -209,7 +215,7 @@ def _run_tool_agent(model, prompt: str, user_message: str, tools: list, max_tool
     used: list[str] = []
     model_with_tools = model.bind_tools(tools) if tools else model
 
-    for _ in range(max_tool_rounds + 1):
+    for round_number in range(max_tool_rounds + 1):
         response = model_with_tools.invoke(messages)
         messages.append(response)
         calls = getattr(response, "tool_calls", None) or []
@@ -223,6 +229,7 @@ def _run_tool_agent(model, prompt: str, user_message: str, tools: list, max_tool
             selected_tool = tools_by_name.get(name)
             if selected_tool is None:
                 # Specialist-level allowlist: never execute a tool outside this node's scope.
+                logger.warning("Tool blocked by specialist allowlist tool=%s", name)
                 output = _untrusted_tool_payload(
                     name,
                     {"error": "Tool is not available to this specialist."},
@@ -230,20 +237,21 @@ def _run_tool_agent(model, prompt: str, user_message: str, tools: list, max_tool
             else:
                 try:
                     validated_args = _validate_tool_arguments(selected_tool, args)
-                    tool_started = __import__("time").perf_counter()
+                    tool_started = time.perf_counter()
+                    logger.info("Tool started tool=%s round=%s", name, round_number + 1)
                     raw_output = selected_tool.invoke(validated_args)
                     safe_output = _limit_tool_output(raw_output)
                     output = _untrusted_tool_payload(name, safe_output)
                     used.append(name)
                     logger.info(
                         "Agent tool completed tool=%s duration_ms=%.1f",
-                        name, (__import__("time").perf_counter() - tool_started) * 1000,
+                        name, (time.perf_counter() - tool_started) * 1000,
                     )
                 except ValueError as exc:
                     # Validation failures do not execute the tool.
                     logger.warning(
-                        "Tool arguments rejected tool=%s reason=%s",
-                        name, str(exc)[:300],
+                        "Tool arguments rejected tool=%s error_type=%s",
+                        name, type(exc).__name__,
                     )
                     output = _untrusted_tool_payload(
                         name,
@@ -285,6 +293,11 @@ def run_procurement_agent(user_id: int, message: str, current_quotes=None, check
     if not settings.google_api_key:
         raise RuntimeError("GOOGLE_API_KEY is missing.")
 
+    logger.info(
+        "Procurement agent request started user_id=%s message_chars=%s current_quote_count=%s",
+        user_id, len(message or ""), len(current_quotes or []),
+    )
+
     model = ChatGoogleGenerativeAI(
         model=settings.gemini_model,
         google_api_key=settings.google_api_key,
@@ -299,7 +312,11 @@ def run_procurement_agent(user_id: int, message: str, current_quotes=None, check
 
     # Tool access is deliberately scoped by specialist.
     specialist_tools = {
-        "quotation_analyst": [tools_by_name["compare_current_quotations"]],
+        "quotation_analyst": [
+            tools_by_name["compare_current_quotations"],
+            tools_by_name["search_knowledge_base"],
+            tools_by_name["get_vendor_history"],
+        ],
         "market_analyst": [tools_by_name["search_market_information"]],
         "historical_analyst": [
             tools_by_name["search_knowledge_base"],
@@ -322,12 +339,17 @@ def run_procurement_agent(user_id: int, message: str, current_quotes=None, check
 
     def make_specialist_node(agent_name: str):
         def specialist_node(state: ProcurementState):
+            logger.info("Specialist started agent=%s", agent_name)
             result, used = _run_tool_agent(
                 model=model,
                 prompt=SPECIALIST_PROMPTS[agent_name],
                 user_message=(f"Recent conversation:\n{_conversation_context(state.get('messages', []))}\n\n"
                               f"Current request: {state['user_message']}"),
                 tools=specialist_tools[agent_name],
+            )
+            logger.info(
+                "Specialist completed agent=%s tools_used=%s result_chars=%s",
+                agent_name, len(used), len(result),
             )
             return {
                 "specialist_result": result,
@@ -414,12 +436,20 @@ def run_procurement_agent(user_id: int, message: str, current_quotes=None, check
             "has_current_quotes": bool(current_quotes),
         },
     }
+    graph_started = time.perf_counter()
     result = graph.invoke({
         "messages": [HumanMessage(content=message)],
         "user_message": message,
         "current_quotes": current_quotes or [],
         "tools_used": [],
     }, config=invoke_config)
+
+    logger.info(
+        "Procurement agent request completed route=%s tools_used=%s duration_ms=%.1f",
+        result.get("route", "general_assistant"),
+        len(result.get("tools_used", [])),
+        (time.perf_counter() - graph_started) * 1000,
+    )
 
     return {
         "answer": result.get("final_answer") or result.get("strategy_result") or "I could not prepare a response.",
