@@ -1,0 +1,38 @@
+[
+  {
+    "id": "ROUTE-01",
+    "input": "Compare the uploaded vendor quotations and identify the lowest landed cost.",
+    "expected_route": "quotation_analyst",
+    "expected_tools": [
+      "compare_current_quotations"
+    ]
+  },
+  {
+    "id": "ROUTE-02",
+    "input": "Find current public market benchmarks for stainless steel sheet pricing.",
+    "expected_route": "market_analyst",
+    "expected_tools": [
+      "search_market_information"
+    ]
+  },
+  {
+    "id": "ROUTE-03",
+    "input": "What payment terms did we agree with Northstar in our previous purchase orders?",
+    "expected_route": "historical_analyst",
+    "expected_tools": [
+      "search_knowledge_base"
+    ]
+  },
+  {
+    "id": "ROUTE-04",
+    "input": "Act as the supplier and simulate a negotiation with me.",
+    "expected_route": "supplier_simulator",
+    "expected_tools": []
+  },
+  {
+    "id": "ROUTE-05",
+    "input": "What does net 30 payment terms mean?",
+    "expected_route": "general_assistant",
+    "expected_tools": []
+  }
+]
